@@ -38,6 +38,45 @@ sudo cp ~/mujina_ws/src/mujina_ros/mujina/config/90-mujina.rules /etc/udev/rules
 sudo udevadm control --reload
 ```
 
+### Using a Low-Spec ARM SBC as the Onboard PC
+When you use a low-spec ARM single-board computer as the onboard PC instead of the LattePanda IOTA, build and use the `dev/low_power_PC` branch:
+```
+cd ~/mujina_ws/src/mujina_ros
+git checkout dev/low_power_PC
+cd ~/mujina_ws/
+colcon build --symlink-install
+source ~/mujina_ws/install/setup.bash
+```
+
+Tested board:
+- Radxa ROCK 5B (8 GB RAM)
+- OS image written to a 64 GB microSD card
+
+#### `mujina_main` options
+| Option | Default | Description |
+|---|---|---|
+| `--sim` | off | Run with the MuJoCo simulator instead of the CAN interfaces |
+| `--loop-stats-interval SEC` | `5.0` | Interval in seconds to log the timing of the control loop and the CAN loop (`[loop-stats]`). `0` disables the log |
+| `--gil-switch-interval SEC` | `0.0002` | Python GIL switch interval in seconds (Python default: `0.005`). Keeps both loops at 50 Hz on low-spec boards |
+
+Example:
+```
+ros2 run mujina_control mujina_main --loop-stats-interval 10
+```
+
+ROS arguments can be passed after `--ros-args`, e.g. to show the command log of every control cycle:
+```
+ros2 run mujina_control mujina_main --ros-args --log-level mujina_main_controller:=debug
+```
+
+`[loop-stats]` log format:
+```
+[loop-stats] can_loop: target 20.0 ms | exec avg 12.59 ms, max 17.31 ms | period max 21.07 ms | overrun 0/251
+```
+- `exec avg / max`: time spent in one cycle
+- `period max`: largest interval between the starts of two cycles
+- `overrun`: number of cycles longer than the target / number of cycles in the interval
+
 ## Reinforcement Learning
 For reinforcement learning with Isaac Lab, please refer to [this blog post](https://rt-net.jp/mobility/archives/28025).
 

@@ -21,8 +21,8 @@
 
 import os
 
+import numpy as np
 import onnxruntime
-import torch
 from ament_index_python.packages import get_package_share_directory
 
 from mujina_control.mujina_utils import (
@@ -33,26 +33,37 @@ from mujina_control.mujina_utils import (
 
 
 class OnnxPredictor:
-    def __init__(self, model_path: str) -> None:
+     def __init__(self, model_path: str) -> None:
+        self.model_path = model_path
+        session_options = onnxruntime.SessionOptions()
+        session_options.add_session_config_entry(
+            'session.intra_op.allow_spinning', '0'
+        )
+        session_options.add_session_config_entry(
+            'session.inter_op.allow_spinning', '0'
+        )
+        # The policy is a tiny MLP: a single thread is fastest and avoids
+        # competing with the CAN thread for CPU cores on small boards.
+        session_options.intra_op_num_threads = 1
+        session_options.inter_op_num_threads = 1
         self.session = onnxruntime.InferenceSession(
-            model_path, providers=["CPUExecutionProvider"]
+            model_path,
+            sess_options=session_options,
+            providers=['CPUExecutionProvider'],
         )
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
 
-    def get_onnx_output(self, obs: torch.Tensor) -> torch.Tensor:
+     def get_onnx_output(self, obs: np.ndarray) -> np.ndarray:
         clip_obs = normalization.clip_observations
-        obs = torch.clip(obs, -clip_obs, clip_obs)
+        obs = np.clip(obs, -clip_obs, clip_obs).astype(np.float32)
 
-        with torch.no_grad():
-            actions: torch.Tensor = torch.from_numpy(
-                self.session.run(
-                    [self.output_name], {self.input_name: obs.detach().numpy().copy()}
-                )[0]
-            ).clone()
+        actions = self.session.run(
+            [self.output_name], {self.input_name: obs}
+        )[0]
 
         clip_actions = normalization.clip_actions
-        actions = torch.clip(actions, -clip_actions, clip_actions)
+        actions = np.clip(actions, -clip_actions, clip_actions)
         return actions[0]  # reference angle [rad]
 
 
@@ -62,7 +73,7 @@ def test_read_onnx_policy():
         "models/policy.onnx",
     )
     onnx_predictor = OnnxPredictor(model_path)
-    dummy_obs = torch.zeros((1, 45), dtype=torch.float32)
+    dummy_obs = np.zeros((1, 45), dtype=np.float32)
     output = onnx_predictor.get_onnx_output(dummy_obs)
     print(output)
 
@@ -87,7 +98,7 @@ def test_get_policy_output():
         dof_vel,
         actions,
     )
-    print(obs.numpy()[0])
+    print(obs[0])
     print(onnx_predictor.get_onnx_output(obs))
 
 

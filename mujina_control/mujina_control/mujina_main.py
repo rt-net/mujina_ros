@@ -32,11 +32,8 @@ import time
 from functools import partial
 from typing import Literal, Tuple, Union  # noqa: F401
 
-import mujoco
 from mujina_control.mujina_utils.mujina_onnx import OnnxPredictor
-import mujoco.viewer
 import rclpy
-import torch
 from ament_index_python.packages import get_package_share_directory
 from builtin_interfaces.msg import Time
 from geometry_msgs.msg import Twist
@@ -58,6 +55,128 @@ from .mujina_utils.parameters import parameters as P
 
 
 KNEE_MOTOR_IDS = [3, 6, 9, 12]
+
+# mujoco (and its GL viewer) is only needed for --sim. It is imported lazily so
+# that the real robot can run on headless / low-spec boards without it.
+mujoco = None
+
+
+def _import_mujoco():
+    global mujoco
+    if mujoco is None:
+        import mujoco as _mujoco
+        import mujoco.viewer  # noqa: F401
+        mujoco = _mujoco
+    return mujoco
+
+
+class LoopStats:
+    """Measure execution time / period of a periodic callback.
+
+    Every ``report_interval`` seconds it logs:
+      exec avg/max  : time spent inside the callback [ms]
+      period max    : largest interval between two callback starts [ms]
+      overrun       : cycles whose exec time exceeded the target period
+    Set ``report_interval`` to 0 to disable.
+    """
+
+    def __init__(self, logger, name, target_hz, report_interval=5.0):
+        self.logger = logger
+        self.name = name
+        self.target_period = 1.0 / target_hz
+        self.report_interval = report_interval
+        self._reset(time.perf_counter())
+        self._last_start = None
+
+    def _reset(self, now):
+        self._window_start = now
+        self._count = 0
+        self._exec_sum = 0.0
+        self._exec_max = 0.0
+        self._period_max = 0.0
+        self._overrun = 0
+
+    def record(self, start, end):
+        if self.report_interval <= 0:
+            return
+        exec_time = end - start
+        if self._last_start is not None:
+            self._period_max = max(self._period_max, start - self._last_start)
+        self._last_start = start
+        self._count += 1
+        self._exec_sum += exec_time
+        self._exec_max = max(self._exec_max, exec_time)
+        if exec_time > self.target_period:
+            self._overrun += 1
+
+        if end - self._window_start >= self.report_interval:
+            self.logger.info(
+                '[loop-stats] {}: target {:.1f} ms | exec avg {:.2f} ms, '
+                'max {:.2f} ms | period max {:.2f} ms | overrun {}/{}'.format(
+                    self.name,
+                    self.target_period * 1e3,
+                    self._exec_sum / self._count * 1e3,
+                    self._exec_max * 1e3,
+                    self._period_max * 1e3,
+                    self._overrun,
+                    self._count,
+                )
+            )
+            self._reset(end)
+
+
+class PeriodicThread:
+    """Run ``func`` at a fixed rate in a dedicated thread.
+
+    The control / CAN loops used to be rclpy timers. On small ARM boards the
+    Python executor could not keep up with the high-rate IMU subscription
+    (~230 Hz) and the 50 Hz timers were starved down to ~20 Hz with stalls of
+    up to 1 s. Running the loops in their own threads with absolute-deadline
+    scheduling makes their rate independent of executor load; the executor
+    is then only used for topic I/O.
+    """
+
+    def __init__(self, name, hz, func, logger):
+        """Create (but do not start) the loop thread."""
+        self.name = name
+        self.period = 1.0 / hz
+        self.func = func
+        self.logger = logger
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, name=name, daemon=True
+        )
+
+    def start(self):
+        """Start the loop."""
+        self._thread.start()
+
+    def stop(self, timeout=1.0):
+        """Stop the loop and wait for the current cycle to finish."""
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout)
+
+    def _run(self):
+        next_time = time.perf_counter()
+        while not self._stop.is_set():
+            try:
+                self.func()
+            except Exception as exc:
+                # Same as an exception in an rclpy timer: stop the whole
+                # process instead of silently losing the loop.
+                self.logger.fatal(
+                    '{} stopped by exception: {!r}'.format(self.name, exc)
+                )
+                rclpy.try_shutdown()
+                raise
+            next_time += self.period
+            delay = next_time - time.perf_counter()
+            if delay > 0:
+                self._stop.wait(delay)
+            elif -delay > self.period:
+                # More than one period behind: do not burst to catch up.
+                next_time = time.perf_counter()
 
 
 # Current status of robot(motor)
@@ -352,10 +471,18 @@ class BaseNode(Node):
         peripheral_state, robot_command = params
         with peripheral_state.lock:
             peripheral_state.control_enable = True
+            # fail safe to the limited scale on pads without an RB button
+            six_pushed = msg.buttons[5] if len(msg.buttons) > 5 else 0
+            speed_scale = (
+                1.0 if six_pushed == 1 else P.commands.normal_speed_scale
+            )
+            turn_speed_scale = (
+                1.0 if six_pushed == 1 else P.commands.normal_turn_speed_scale
+            )
             peripheral_state.control_command = [
-                msg.axes[1],
-                msg.axes[0],
-                msg.axes[3],
+                msg.axes[1] * speed_scale,
+                msg.axes[0] * speed_scale,
+                msg.axes[3] * turn_speed_scale,
             ]
             one_pushed = msg.buttons[0]
             two_pushed = msg.buttons[1]
@@ -529,14 +656,21 @@ class CanCommunicationNode(BaseNode):
 
         self.error_count = [0] * self.n_motor
 
-        self.timer = self.create_timer(1 / P.CAN_HZ, self.timer_callback)
+        self.loop_stats = LoopStats(self.get_logger(), 'can_loop', P.CAN_HZ)
+        # Held during a CAN cycle so that the knee zero sequence (run from the
+        # joy callback in the executor thread) never overlaps a CAN cycle.
+        self.can_lock = threading.Lock()
+        self.loop_thread = PeriodicThread(
+            'can_loop', P.CAN_HZ, self.timer_callback, self.get_logger()
+        )
 
     def start_knee_zero_position_sequence(self):
         if self.knee_zero_in_progress:
             self.get_logger().warn('Knee zero position is already running.')
             return
 
-        self.knee_zero_in_progress = True
+        with self.can_lock:
+            self.knee_zero_in_progress = True
         with self.robot_command.lock:
             self.robot_command.robot_mode = RobotModeCommand.CALIBRATING
         self.pub_robot_mode_timer_cb()
@@ -607,6 +741,14 @@ class CanCommunicationNode(BaseNode):
         subprocess.run(['sudo', '-n', 'shutdown', 'now'], check=True, timeout=10)
 
     def timer_callback(self):
+        start = time.perf_counter()
+        try:
+            with self.can_lock:
+                self._can_cycle()
+        finally:
+            self.loop_stats.record(start, time.perf_counter())
+
+    def _can_cycle(self):
         if self.knee_zero_in_progress:
             return
 
@@ -703,6 +845,7 @@ class SimCommunication(BaseNode):
         )
 
         self.get_logger().info('Init sim node')
+        _import_mujoco()
 
         xml_path = os.path.abspath(
             'src/mujina_ros/mujina_control/models/scene.xml'
@@ -838,7 +981,6 @@ class MainController(Node):
     ):
         super().__init__('mujina_main_controller')
         self.get_logger().info('Init main_controller Node')
-        self.timer = self.create_timer(1.0 / P.CONTROL_HZ, self.timer_callback)
         self.robot_state = robot_state
         self.robot_command = robot_command
         self.peripheral_state = peripheral_state
@@ -859,7 +1001,24 @@ class MainController(Node):
         self.is_safe = True
         self.last_actions = [0.0] * 12
 
+        self.loop_stats = LoopStats(
+            self.get_logger(), 'control_loop', P.CONTROL_HZ
+        )
+        self.loop_thread = PeriodicThread(
+            'control_loop',
+            P.CONTROL_HZ,
+            self.timer_callback,
+            self.get_logger(),
+        )
+
     def timer_callback(self):
+        start = time.perf_counter()
+        try:
+            self._control_cycle()
+        finally:
+            self.loop_stats.record(start, time.perf_counter())
+
+    def _control_cycle(self):
         #self.get_logger().info('test')
         with self.robot_command.lock:
             robot_mode = self.robot_command.robot_mode
@@ -930,13 +1089,13 @@ class MainController(Node):
                         ]
                     ]
                 else:
-                    commands = torch.tensor(
-                        [[0.0, 0.0, 0.0, 0.0]],
-                        dtype=torch.float,
-                        requires_grad=False,
-                    )
+                    commands = [[0.0, 0.0, 0.0, 0.0]]
 
-                self.get_logger().info(
+                # debug level: logging every 50 Hz cycle at info level costs
+                # several ms per cycle on small boards.
+                # Show with:
+                #   --ros-args --log-level mujina_main_controller:=debug
+                self.get_logger().debug(
                     'High Level Commands: {}'.format(commands)
                 )
 
@@ -1011,7 +1170,8 @@ class MainController(Node):
             scaled_actions = P.control.action_scale * actions
 
             ref_angle = [
-                a + b for a, b in zip(scaled_actions, P.DEFAULT_ANGLE[:])
+                float(a + b)
+                for a, b in zip(scaled_actions, P.DEFAULT_ANGLE[:])
             ]
             with self.robot_state.lock:
                 for i in range(len(ref_angle)):
@@ -1031,13 +1191,28 @@ class MainController(Node):
             with self.robot_command.lock:
                 self.robot_command.angle = ref_angle
 
-            self.last_actions = actions[:]
+            self.last_actions = actions.tolist()
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--sim', action='store_true', help='do simulation')
-    args = parser.parse_args()
+    parser.add_argument(
+        '--loop-stats-interval',
+        type=float,
+        default=5.0,
+        help='interval [s] to log control/CAN loop timing (0 disables)',
+    )
+    parser.add_argument(
+        '--gil-switch-interval',
+        type=float,
+        default=0.0002,
+        help='Python GIL switch interval [s] (Python default: 0.005). '
+        '0.0002 keeps both loops at 50 Hz on ROCK 5B',
+    )
+    # strip --ros-args ... so that ROS arguments (e.g. --log-level) can be
+    # passed together with the options above
+    args = parser.parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])
 
     print('Hello mujina!!')
     rclpy.init()
@@ -1063,12 +1238,32 @@ def main():
                 peripheral_state,
             )
 
+        main_controller.loop_stats.report_interval = args.loop_stats_interval
+        if hasattr(communication_thread, 'loop_stats'):
+            communication_thread.loop_stats.report_interval = (
+                args.loop_stats_interval
+            )
+
+        # The CAN loop releases/re-acquires the GIL ~12 times per cycle
+        # (blocking CAN recv). While the executor thread is busy with Python
+        # callbacks each re-acquire can take up to the switch interval
+        # (default 5 ms), which alone can exceed the 20 ms cycle.
+        sys.setswitchinterval(args.gil_switch_interval)
+
         executor = MultiThreadedExecutor(num_threads=2)
         executor.add_node(communication_thread)
         executor.add_node(main_controller)
+
+        loop_threads = [main_controller.loop_thread]
+        if hasattr(communication_thread, 'loop_thread'):  # real robot only
+            loop_threads.append(communication_thread.loop_thread)
+        for loop_thread in loop_threads:
+            loop_thread.start()
         try:
             executor.spin()
         finally:
+            for loop_thread in loop_threads:
+                loop_thread.stop()
             executor.shutdown()
 
     except KeyboardInterrupt:

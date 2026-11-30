@@ -137,6 +137,11 @@ class commands:
     heading_command = (
         False  # if true: compute ang vel command from heading error
     )
+    # joystick command scale while the speed boost button (RB) is released
+    normal_speed_scale = 0.5  # linear x / y
+    # yaw (turning) uses full scale by default: at 0.5 the policy only turns
+    # at ~0.27 rad/s, which felt too slow. RB still gives 1.0.
+    normal_turn_speed_scale = 1.0
 
     class ranges:
         lin_vel_x = [-1.0, 1.0]  # min max [m/s]

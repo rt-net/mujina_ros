@@ -24,17 +24,17 @@
 import os
 import pprint
 
-import torch
+import numpy as np
 import urdf_parser_py.urdf as urdf
 from ament_index_python.packages import get_package_share_directory
 
-from .legged_gym_math import wrap_to_pi
-from .legged_gym_math.isaacgym_torch_utils import (
-    get_axis_params,
-    quat_apply,
-    quat_rotate_inverse,
-)
 from .parameters import parameters as P
+
+# NOTE: torch is intentionally NOT imported at module level.
+# The real-robot control loop only needs numpy + onnxruntime, which keeps
+# memory usage and startup time low on small ARM boards
+# (Raspberry Pi, ROCK 5B, ...). torch is imported lazily only by the
+# TorchScript helpers (read_torch_policy / get_policy_output).
 
 
 def get_can_device(motor_id):
@@ -103,12 +103,16 @@ def test_get_urdf_joint_params():
 
 
 def read_torch_policy(policy_path):
+    import torch
+
     policy = torch.jit.load(policy_path)
     policy.eval()
     return policy
 
 
 def test_read_torch_policy():
+    import torch
+
     policy_path = os.path.join(
         get_package_share_directory('mujina_control'),
         'models/policy.pt',
@@ -121,6 +125,34 @@ def test_read_torch_policy():
         print(output.numpy()[0])
 
 
+# numpy versions of the isaacgym quaternion helpers (quat order: x, y, z, w)
+def quat_rotate_inverse(q, v):
+    """Rotate vector v by the inverse of quaternion q (xyzw)."""
+    q_w = q[3]
+    q_vec = q[:3]
+    a = v * (2.0 * q_w**2 - 1.0)
+    b = np.cross(q_vec, v) * q_w * 2.0
+    c = q_vec * np.dot(q_vec, v) * 2.0
+    return a - b + c
+
+
+def quat_apply(q, v):
+    """Rotate vector v by quaternion q (xyzw)."""
+    xyz = q[:3]
+    t = np.cross(xyz, v) * 2.0
+    return v + q[3] * t + np.cross(xyz, t)
+
+
+def wrap_to_pi(angles):
+    angles = angles % (2 * np.pi)
+    return angles - 2 * np.pi * (angles > np.pi)
+
+
+_DEFAULT_DOF_POS = np.asarray(P.DEFAULT_ANGLE, dtype=np.float32)
+_FORWARD_VEC = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+_GRAVITY_VEC = np.array([0.0, 0.0, -1.0], dtype=np.float32)
+
+
 def get_policy_observation(
     base_quat_,
     # base_lin_vel_,
@@ -130,83 +162,54 @@ def get_policy_observation(
     dof_vel_,
     actions_,
 ):
+    """Build the (1, 45) float32 policy observation with numpy."""
     obs_scales = normalization.obs_scales
-    default_dof_pos = torch.tensor(P.DEFAULT_ANGLE, dtype=torch.float32)
 
-    forward_vec = torch.tensor(
-        [1.0, 0.0, 0.0], dtype=torch.float, requires_grad=False
-    ).reshape(1, -1)
-    gravity_vec = torch.tensor(
-        get_axis_params(-1.0, 2), dtype=torch.float, requires_grad=False
-    ).reshape(1, -1)
-    base_quat = torch.tensor(
-        base_quat_, dtype=torch.float, requires_grad=False
-    ).reshape(1, -1)
-    # base_lin_vel = torch.tensor(
-    #     base_lin_vel_[:], dtype=torch.float, requires_grad=False
-    # ).reshape(1, -1)
-    base_ang_vel = torch.tensor(
-        base_ang_vel_[:], dtype=torch.float, requires_grad=False
-    ).reshape(1, -1)
-    command = torch.tensor(
-        command_, dtype=torch.float, requires_grad=False
-    ).reshape(1, -1)
-    dof_pos = torch.tensor(
-        dof_pos_, dtype=torch.float, requires_grad=False
-    ).reshape(1, -1)
-    dof_vel = torch.tensor(
-        dof_vel_, dtype=torch.float, requires_grad=False
-    ).reshape(1, -1)
-    actions = torch.tensor(
-        actions_, dtype=torch.float, requires_grad=False
-    ).reshape(1, -1)
-    # command_scale = torch.tensor(
-    #    [obs_scales.lin_vel, obs_scales.lin_vel, obs_scales.ang_vel],
-    #    requires_grad=False,
-    # )
+    base_quat = np.asarray(base_quat_, dtype=np.float32).reshape(-1)
+    base_ang_vel = np.asarray(base_ang_vel_, dtype=np.float32).reshape(-1)
+    command = np.array(command_, dtype=np.float32).reshape(-1)
+    dof_pos = np.asarray(dof_pos_, dtype=np.float32).reshape(-1)
+    dof_vel = np.asarray(dof_vel_, dtype=np.float32).reshape(-1)
+    actions = np.asarray(actions_, dtype=np.float32).reshape(-1)
 
-    # base_lin_vel = quat_rotate_inverse(base_quat, base_lin_vel)
     # base_ang_vel = quat_rotate_inverse(base_quat, base_ang_vel)
-    projected_gravity = quat_rotate_inverse(base_quat, gravity_vec)
-    # print("----------------------------------")
-    # print(base_quat.numpy()[0])
-    # print(base_lin_vel.numpy()[0])
-    # print(base_ang_vel.numpy()[0])
-    # print(projected_gravity.numpy()[0])
+    projected_gravity = quat_rotate_inverse(base_quat, _GRAVITY_VEC)
 
     if P.commands.heading_command:
-        forward = quat_apply(base_quat, forward_vec)
-        heading = torch.atan2(forward[:, 1], forward[:, 0])
-        command[:, 2] = torch.clip(
-            0.5 * wrap_to_pi(command[:, 3] - heading), -1.0, 1.0
+        forward = quat_apply(base_quat, _FORWARD_VEC)
+        heading = np.arctan2(forward[1], forward[0])
+        command[2] = np.clip(
+            0.5 * wrap_to_pi(command[3] - heading), -1.0, 1.0
         )
 
-    obs = torch.cat(
+    obs = np.concatenate(
         (
             # base_lin_vel * obs_scales.lin_vel,  # 3D
             base_ang_vel * obs_scales.ang_vel,  # 3D
             projected_gravity,  # 3D
-            command[:, :3],  # 3D
-            (dof_pos - default_dof_pos) * obs_scales.dof_pos,  # 12D
+            command[:3],  # 3D
+            (dof_pos - _DEFAULT_DOF_POS) * obs_scales.dof_pos,  # 12D
             dof_vel * obs_scales.dof_vel,  # 12D
             actions,  # 12D
             # is_standing,
-        ),
-        dim=-1,
-    )
-    return obs
+        )
+    ).astype(np.float32)
+    return obs.reshape(1, -1)
 
 
 def get_policy_output(policy, obs):
+    """Run a TorchScript policy (obs: numpy array of shape (1, 45))."""
+    import torch
+
     clip_obs = normalization.clip_observations
-    obs = torch.clip(obs, -clip_obs, clip_obs)
+    obs = torch.from_numpy(np.clip(obs, -clip_obs, clip_obs))
 
     with torch.no_grad():
-        actions = policy(obs)
+        actions = policy(obs).numpy()
 
     clip_actions = normalization.clip_actions
-    actions = torch.clip(actions, -clip_actions, clip_actions)
-    return actions.numpy()[0]  # reference angle [rad]
+    actions = np.clip(actions, -clip_actions, clip_actions)
+    return actions[0]  # reference angle [rad]
 
 
 def test_get_policy_output():
@@ -230,7 +233,7 @@ def test_get_policy_output():
         dof_vel,
         actions,
     )
-    print(obs.numpy()[0])
+    print(obs[0])
     print(get_policy_output(policy, obs))
 
 
